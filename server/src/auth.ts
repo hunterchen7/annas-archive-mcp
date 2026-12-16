@@ -1,3 +1,4 @@
+import { localKeys } from "./localKeys.js";
 import { KeyVerdictCache } from "./keyCache.js";
 import { safeRequest } from "./safeHttp.js";
 
@@ -26,6 +27,9 @@ export function keyValidationError(
   result: ValidationResult,
 ): { status: 401 | 503; message: string } | null {
   if (result.ok) return null;
+  if (localKeys && result.reason !== "unreachable") {
+    return { status: 401, message: "Provide a valid private access key issued by this server's operator." };
+  }
   if (result.reason === "missing") {
     return {
       status: 401,
@@ -60,11 +64,16 @@ async function probe(domain: string, key: string): Promise<boolean> {
     maxRedirects: 0,
     followRedirects: false,
   });
+  if (response.statusCode < 200 || response.statusCode >= 400) {
+    throw new Error(`Account endpoint unavailable (HTTP ${response.statusCode})`);
+  }
   const setCookie = response.headers["set-cookie"] || [];
   return setCookie.some((cookie) => cookie.startsWith("aa_account_id2="));
 }
 
 async function validateUncached(key: string): Promise<ValidationResult> {
+  // Reserve this prefix even after switching back to membership mode.
+  if (localKeys || key.trim().startsWith("local_")) return { ok: false, reason: "invalid" };
   let lastError = "";
   for (const domain of DOMAINS) {
     try {

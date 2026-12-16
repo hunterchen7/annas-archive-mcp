@@ -1,6 +1,7 @@
 services:
   postgres:
     image: postgres:17-alpine
+    restart: unless-stopped
     environment:
       POSTGRES_DB: annas
       POSTGRES_USER: annas
@@ -41,6 +42,7 @@ services:
       PGDATABASE: annas
       PGUSER: annas
       PGPASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      LOCAL_ADMIN_HASH: ${LOCAL_ADMIN_HASH:-}
       RATE_LIMIT: ${RATE_LIMIT:-60}
       TRUST_PROXY: ${TRUST_PROXY:-loopback, linklocal, uniquelocal}
       TRANSPORT: ${TRANSPORT:-http}

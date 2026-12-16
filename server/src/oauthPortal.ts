@@ -1,3 +1,4 @@
+import { localKeys } from "./localKeys.js";
 import express, { type Request, type Response, type Router } from "express";
 import {
   InvalidGrantError,
@@ -82,12 +83,17 @@ export function callbackPage(redirectUrl: string): string {
 <h1>Key linked</h1>
 <p>Returning you to <strong>${escapeHtml(destination.origin)}</strong> to finish the connection.</p>
 <p><a href="${escapedUrl}">Continue to your MCP client</a> if nothing happens automatically.</p>
-<p class="fine">The destination receives the one-time OAuth code, not your Anna's Archive key.</p>`,
+<p class="fine">The destination receives only the one-time OAuth code. Your key stays out of the callback.</p>`,
   "Returning to your MCP client",
   `<meta http-equiv="refresh" content="0;url=${escapedUrl}">`);
 }
 
 function disclosures(): string {
+  if (localKeys) return `<section class="card">
+  <h2>Private metadata access</h2>
+  <p>Use the local_ key issued by this server's operator. This grants metadata searches only. Downloads and document reading are disabled.</p>
+  <p>This server receives the key over HTTPS, checks its SHA-256 hash locally and stores only the hash with the connection. It never sends the key to Anna's Archive. Removing the hash from the active list blocks linked sessions.</p>
+</section>`;
   return `<section class="card warning">
   <h2>Exactly when your key is plaintext</h2>
   <ol>
@@ -119,14 +125,14 @@ function linkPage(
 ): string {
   const redirectOrigin = new URL(redirectUri).origin;
   return page(`
-<h1>Link your membership key</h1>
+<h1>Link your ${localKeys ? "private access" : "membership"} key</h1>
 <p>A client using the unverified, self-supplied label <strong>${escapeHtml(clientName.slice(0, 120))}</strong> is asking to use this Anna's Archive MCP server. There is no account or signup for this server.</p>
 <section class="card warning">
   <h2>Verify the client destination</h2>
   <p>After linking, the one-time OAuth code will be sent to:</p>
   <p><code>${escapeHtml(redirectOrigin)}</code></p>
   <p class="fine">Registered callback: <code>${escapeHtml(redirectUri.slice(0, 2_048))}</code></p>
-  <p>The client label is not verified. Continue only if you recognize and trust this destination. The destination receives OAuth tokens for this MCP server, but it does not receive the Anna's Archive key itself.</p>
+  <p>The client label is not verified. Continue only if you recognize and trust this destination. The destination receives OAuth tokens for this MCP server, but it does not receive your key.</p>
 </section>
 ${error ? `<div class="card error">${escapeHtml(error)}</div>` : ""}
 ${disclosures()}
@@ -137,35 +143,35 @@ ${disclosures()}
     <strong>I recognize and trust ${escapeHtml(redirectOrigin)}</strong>
     <small>I understand that the displayed client name is self-supplied and unverified.</small>
   </label>
-  <label for="key">Anna's Archive membership secret key</label>
+  <label for="key">${localKeys ? "Private access key" : "Anna's Archive membership secret key"}</label>
   <input id="key" name="key" type="password" maxlength="512" required autocomplete="off" spellcheck="false">
-  <p class="fine">This is your Anna's Archive key, not an OAuth client secret. It is never placed in the callback URL.</p>
+  <p class="fine">Your key stays out of the callback URL.</p>
 
   <label>How long should this connection last?</label>
   <label class="choice">
     <input type="radio" name="retention" value="persistent" checked>
     <strong>Until I disconnect</strong>
-    <small>Recommended. The encrypted key has no automatic expiry. Access tokens are short-lived and refresh automatically; revoking the connection deletes the encrypted key.</small>
+    <small>Recommended. The connection has no automatic expiry. Access tokens are short-lived and refresh automatically; revoking the connection deletes the connection record.</small>
   </label>
   <label class="choice">
     <input type="radio" name="retention" value="days_30">
     <strong>30 days</strong>
-    <small>Access stops 30 days after OAuth activation. The encrypted row is deleted by the next hourly cleanup, or later if the service is not running.</small>
+    <small>Access stops 30 days after OAuth activation. The connection record is deleted by the next hourly cleanup, or later if the service is not running.</small>
   </label>
   <label class="choice">
     <input type="radio" name="retention" value="days_14">
     <strong>14 days</strong>
-    <small>Access stops 14 days after OAuth activation. The encrypted row is deleted by the next hourly cleanup, or later if the service is not running.</small>
+    <small>Access stops 14 days after OAuth activation. The connection record is deleted by the next hourly cleanup, or later if the service is not running.</small>
   </label>
   <label class="choice">
     <input type="radio" name="retention" value="days_7">
     <strong>7 days</strong>
-    <small>Access stops 7 days after OAuth activation. The encrypted row is deleted by the next hourly cleanup, or later if the service is not running.</small>
+    <small>Access stops 7 days after OAuth activation. The connection record is deleted by the next hourly cleanup, or later if the service is not running.</small>
   </label>
   <label class="choice">
     <input type="radio" name="retention" value="session">
     <strong>One-hour session</strong>
-    <small>Access expires after one hour and there is no refresh token. The encrypted row is deleted by the next hourly cleanup, or later if the service is not running.</small>
+    <small>Access expires after one hour and there is no refresh token. The connection record is deleted by the next hourly cleanup, or later if the service is not running.</small>
   </label>
   <button type="submit">Validate key and link</button>
 </form>
@@ -174,16 +180,16 @@ ${disclosures()}
 
 function privacyPage(): string {
   return page(`
-<h1>Membership-key handling</h1>
+<h1>Access key handling</h1>
 <p>This page describes the OAuth linking mode for the Anna's Archive MCP server.</p>
 ${disclosures()}
 <section class="card">
   <h2>Retention and deletion</h2>
-  <p><strong>Until I disconnect</strong> has no automatic expiry after the client completes the OAuth code exchange. Before that exchange, the encrypted record is provisional and expires with the five-minute authorization code. An active connection remains until the client calls OAuth revocation, the same key is relinked for that client, or an operator deletes it.</p>
-  <p><strong>7, 14, or 30 days</strong> starts when the client successfully exchanges the OAuth code. The client receives refresh tokens until that deadline. At the deadline, access stops even if cleanup has not run yet; the encrypted row is deleted by the next hourly cleanup, or later if the service is not running.</p>
-  <p><strong>One-hour session</strong> starts when the client successfully exchanges the OAuth code and creates no refresh token. Access expires after one hour. Its encrypted row is then deleted by the hourly cleanup task (which also runs on server startup), normally within the following hour and later if the service is not running.</p>
-  <p>Legacy <code>X-Annas-Secret-Key</code> requests are not persisted: their key remains request-scoped, apart from a short-lived process-local keyed validation verdict.</p>
-</section>`, "Membership-key handling");
+  <p><strong>Until I disconnect</strong> has no automatic expiry after the client completes the OAuth code exchange. Before that exchange, the connection record is provisional and expires with the five-minute authorization code. An active connection remains until the client calls OAuth revocation, the same key is relinked for that client, or an operator deletes it.</p>
+  <p><strong>7, 14, or 30 days</strong> starts when the client successfully exchanges the OAuth code. The client receives refresh tokens until that deadline. At the deadline, access stops even if cleanup has not run yet; the connection record is deleted by the next hourly cleanup, or later if the service is not running.</p>
+  <p><strong>One-hour session</strong> starts when the client successfully exchanges the OAuth code and creates no refresh token. Access expires after one hour. Its connection record is then deleted by the hourly cleanup task (which also runs on server startup), normally within the following hour and later if the service is not running.</p>
+  <p>Legacy <code>X-Annas-Secret-Key</code> requests are not persisted: their key remains request-scoped, with a short-lived local cache of membership validation results only in membership mode.</p>
+</section>`, "Access key handling");
 }
 
 function clearOauthCsrfCookie(
@@ -310,7 +316,7 @@ export function oauthPortalRouter(provider: PostgresOAuthProvider): Router {
         !membershipKey ||
         Buffer.byteLength(membershipKey) > MAX_KEY_BYTES
       ) {
-        throw new PortalInputError("Enter a valid linking request and membership key.");
+        throw new PortalInputError("Enter a valid linking request and access key.");
       }
       if (!isRetention(retentionValue)) {
         throw new PortalInputError("Choose a valid connection retention option.");

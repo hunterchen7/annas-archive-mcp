@@ -26,7 +26,7 @@ describe("OAuth portal terminal responses", () => {
     );
     assert.ok(!body.includes("&state="));
     assert.match(body, /Continue to your MCP client/);
-    assert.match(body, /one-time OAuth code, not your Anna's Archive key/);
+    assert.match(body, /one-time OAuth code\. Your key stays out of the callback/);
   });
 
   test("renders a safe restart page when a valid-looking request has expired", () => {

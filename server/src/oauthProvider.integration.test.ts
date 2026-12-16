@@ -1,9 +1,10 @@
+import { LocalKeys } from "./localKeys.js";
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import { after, beforeEach, describe, test } from "node:test";
 import type { Response } from "express";
 import pg from "pg";
-import { KeyProtector, opaqueToken } from "./oauthCrypto.js";
+import { KeyProtector, opaqueToken, tokenHash } from "./oauthCrypto.js";
 import { PostgresOAuthProvider } from "./oauthProvider.js";
 import type { Retention } from "./oauthRetention.js";
 
@@ -29,6 +30,8 @@ function pkceChallenge(verifier: string): string {
 async function linkedFlow(
   retention: Retention,
   now?: () => Date,
+  localKeys?: LocalKeys,
+  membershipKey = "membership-secret",
 ): Promise<Flow> {
   if (!pool) throw new Error("Integration database is not configured.");
   const provider = new PostgresOAuthProvider({
@@ -36,6 +39,7 @@ async function linkedFlow(
     protector: new KeyProtector(testMasterKey),
     issuerUrl: new URL("https://mcp.example.test"),
     resourceUrl: new URL("https://mcp.example.test/mcp"),
+    localKeys,
     validateKey: async (key) => key === "membership-secret"
       ? { ok: true }
       : { ok: false, reason: "invalid" },
@@ -79,7 +83,6 @@ async function linkedFlow(
   assert.ok(requestToken);
   assert.ok(csrfToken);
   assert.ok(csrfCookieName);
-  const membershipKey = "membership-secret";
   const linked = await provider.completeLink(
     requestToken,
     csrfToken,
@@ -160,6 +163,37 @@ describe("PostgresOAuthProvider", () => {
       Number((await pool.query("SELECT count(*) FROM oauth_connections")).rows[0].count),
       0,
     );
+  });
+
+  integrationTest("local keys link by hash, refresh offline and lose access on removal", async () => {
+    if (!pool) return;
+    const key = `local_${opaqueToken()}`;
+    const keys = new LocalKeys(pool);
+    await keys.initialize();
+    await pool.query("TRUNCATE local_access_keys");
+    assert.ok(await keys.issue("alice", tokenHash(key)));
+    assert.equal(await keys.issue("alice", tokenHash(opaqueToken())), false);
+    assert.equal(await keys.revoke("alice", "wrong"), false);
+    await assert.rejects(linkedFlow("persistent", undefined, keys), /private access key/);
+    const flow = await linkedFlow("persistent", undefined, keys, key);
+    const tokens = await flow.provider.exchangeAuthorizationCode(flow.client, flow.authorizationCode);
+    assert.ok(tokens.refresh_token);
+    const stored = await pool.query("SELECT * FROM oauth_connections");
+    assert.equal(stored.rows[0].key_ciphertext, "");
+    assert.ok(!JSON.stringify(stored.rows).includes(key));
+    await pool.query("UPDATE oauth_connections SET last_validated_at = now() - interval '2 days'");
+    const rotated = await flow.provider.exchangeRefreshToken(flow.client, tokens.refresh_token);
+    await flow.provider.verifyAccessToken(rotated.access_token);
+    const [entry] = await keys.list();
+    assert.equal(entry.name, "alice");
+    assert.ok(await keys.revoke("alice", entry.id));
+    assert.deepEqual(await keys.list(), []);
+    assert.equal(await keys.issue("alice", tokenHash(key)), false);
+    assert.ok(await keys.issue("alice", tokenHash(opaqueToken())));
+    assert.equal(await keys.revoke("alice", entry.id), false);
+    await assert.rejects(flow.provider.verifyAccessToken(rotated.access_token), /invalid or expired/);
+    assert.ok(rotated.refresh_token);
+    await assert.rejects(flow.provider.exchangeRefreshToken(flow.client, rotated.refresh_token), /invalid/);
   });
 
   integrationTest("issues no refresh token for a one-hour session", async () => {

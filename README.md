@@ -1,34 +1,69 @@
 # Anna's Archive MCP Server
 
-A self-hosted [MCP](https://modelcontextprotocol.io) server that indexes Anna's Archive metadata into a local PostgreSQL database. Search books, papers, and documents by title, author, DOI, or ISBN with full-text search, diacritic-insensitive matching, and MD5 deduplication. Get direct download URLs via the Anna's Archive API.
+Search a local PostgreSQL index of Anna's Archive metadata by title, author,
+DOI, or ISBN. The index contains metadata only.
 
-This project only indexes publicly available metadata. It does not host or distribute any copyrighted content. Access to the index — **both searching and downloading** — requires your own [Anna's Archive membership](https://annas-archive.gl/account) secret key.
+**Existing installations can run independently of Anna's Archive.** Use
+[private access keys](#private-access-keys) to search an existing index when
+membership validation is unavailable. Downloading files, reading full text and
+fetching new metadata dumps depend on separate upstream services.
 
 Works with ChatGPT, Codex, Claude Code, Claude Desktop, claude.ai, and other
 MCP-compatible clients. Remote clients can use the built-in OAuth linking flow
 without creating an account for this server.
 
+## Private access keys
+
+On the operator's Mac, install the CLI with Node.js 22 or newer on your PATH.
+Replace the example HTTPS origin with your own.
+
+```sh
+mkdir -p ~/.local/bin
+install -m 755 aa-mcp.mjs ~/.local/bin/aa-mcp
+aa-mcp init https://aa-mcp.example.com
 ```
-                          ┌──────────────────────┐
-                     ┌───▶│     PostgreSQL       │
-                     │    │  FTS + trigram index │
-┌──────────────┐     │    └──────────────────────┘
-│  MCP Client  │     │
-│              │─────┤    ┌──────────────────────┐
-│  Claude Code │     │    │  Anna's Archive      │
-│  Claude.ai   │◀────┼───▶│  POST /account/      │ ← key validation
-│  Any client  │     │    │  fast_download.json  │ ← downloads
-└──────────────┘     │    └──────────────────────┘
-       (OAuth or legacy header)
-                MCP Server
-               (TypeScript)
+
+Copy the printed `LOCAL_ADMIN_HASH` line to the server's `.env`. With the
+database running, run `docker compose up -d --build --no-deps mcp-server`.
+The first start creates the key registry in PostgreSQL. Existing membership
+connections need to relink. OAuth still needs the
+[server configuration](#chatgpt-codex-and-claudeai-oauth) and schema.
+
+### Manage access from the Mac
+
+```sh
+aa-mcp issue alex     # Prints the private file path
+aa-mcp list           # Active names and issue dates
+aa-mcp copy alex      # Copies the key to the macOS clipboard
+aa-mcp revoke alex    # Blocks the key and linked sessions immediately
 ```
+
+Use a distinct lowercase name per person. Send only that person's key through
+a private channel. They can paste it into the OAuth link page or use
+`X-Annas-Secret-Key` over HTTPS. The stdio transport accepts `ANNAS_SECRET_KEY`.
+Revoke before reissuing a name. The new key has its own file. Revocation leaves
+the old file on disk and permanently disables its digest.
+
+The CLI creates owner-only files in `~/.config/aa-mcp` (override with
+`AA_MCP_HOME`). Keep `admin.json` private. It contains the administrative
+credential used over HTTPS for the key management API. The server stores its
+SHA-256 digest. The CLI generates user keys locally and registers only their
+names and hashes. The server receives the actual user key during OAuth linking
+or header authentication. It never forwards these keys to Anna's Archive.
+
+Set `LOCAL_ADMIN_HASH=none` and recreate the server to disable remote
+management while retaining private search. For admin rotation, initialize a
+fresh CLI directory and replace the server digest. **An empty or unset value
+restores membership mode.**
+
+Private mode exposes only `search` and `stats` in MCP. REST metadata lookup
+works, and read/download return HTTP 403.
 
 ## Tools
 
 | Tool       | Description                                                                                                                                                              |
 | ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `search`   | Granular search with dedicated fields for title, author, year range, publisher, ISBN, DOI, language, and format. All combinable. **Requires a validated AA secret key.** |
+| `search`   | Granular search with dedicated fields for title, author, year range, publisher, ISBN, DOI, language, and format. All combinable. **Requires a private key or membership, depending on mode.** |
 | `download` | Get a fast download URL for a document by MD5 hash. **Requires your own Anna's Archive membership secret key** (provided via client headers).                            |
 | `read`     | Extract and return text content from a document by MD5 hash. Supports PDF, EPUB, DJVU, MOBI, and more. Results are cached. **Requires a validated AA secret key.**       |
 | `stats`    | Index statistics — total records and breakdown by source collection. (No key required.)                                                                                  |
@@ -52,6 +87,10 @@ All parameters are optional and combinable. At least one of `query`, `title`, `a
 | `limit`     | number | Max results (default 10, max 50)                           |
 
 ## Quick Start
+
+For an existing index, use the private key steps above. For a new installation,
+start with a metadata dump you already have if the upstream download service
+is unavailable. Without imported metadata the index will be empty.
 
 ```bash
 # 1. Clone and configure
@@ -139,10 +178,9 @@ https://aa-mcp.example.com/mcp
 Leave OAuth Client ID and OAuth Client Secret blank. The server supports
 OAuth dynamic client registration and PKCE, which current ChatGPT/Codex and
 Claude custom connectors can negotiate. A browser page then asks for the
-Anna's Archive membership key and displays the complete plaintext/encryption
-disclosure before linking. No connector-server signup is required.
+operator-issued private key or Anna's Archive membership key, depending on server mode. No connector-server signup is required.
 
-The default retention choice is **Until I disconnect**. Its encrypted key has
+In membership mode, the default retention choice is **Until I disconnect**. Its encrypted key has
 no automatic expiry, while one-hour access tokens refresh automatically. An
 optional **7 days**, **14 days**, or **30 days** choice refreshes automatically
 until its fixed deadline. A **One-hour session** stores the encrypted key only
@@ -155,7 +193,7 @@ can still send the key on every request:
 
 ```bash
 claude mcp add --transport http annas-archive http://localhost:3001/mcp \
-  --header "X-Annas-Secret-Key: YOUR_AA_SECRET_KEY"
+  --header "X-Annas-Secret-Key: YOUR_ACCESS_KEY"
 ```
 
 For Claude Desktop, add to `claude_desktop_config.json`:
@@ -166,7 +204,7 @@ For Claude Desktop, add to `claude_desktop_config.json`:
     "annas-archive": {
       "url": "http://localhost:3001/mcp",
       "headers": {
-        "X-Annas-Secret-Key": "YOUR_AA_SECRET_KEY"
+        "X-Annas-Secret-Key": "YOUR_ACCESS_KEY"
       }
     }
   }
@@ -186,7 +224,7 @@ request logs. Anna's Archive's fast-download API separately requires the key
 in its outbound HTTPS query string during download/read; see the disclosure
 below.
 
-### Key handling and plaintext disclosure
+### Membership mode key handling and plaintext disclosure
 
 The linking page at `/oauth` gives users this disclosure before accepting a
 key:
@@ -299,7 +337,7 @@ annas-archive-mcp/
 - **Granular search** — dedicated title, author, year range, publisher, ISBN, and DOI parameters with per-field GIN indexes
 - **AND matching with fallbacks** — multi-word queries require all terms to match; OR fallback for multi-word, trigram for single-word typo correction
 - **Domain fallback** — Anna's Archive domains change frequently; the server tries `gl` → `gd` → `pk` automatically
-- **Two explicit key modes** — OAuth validates once and persists only an
+- **Membership credentials** — OAuth validates once and persists only an
   AES-256-GCM encrypted key until disconnect (or for the optional one-hour
   session). The legacy header mode validates per client request and never
   writes the key to PostgreSQL. Both modes remove credential headers from the
@@ -315,6 +353,9 @@ annas-archive-mcp/
 ## Configuration
 
 ### Environment Variables
+
+Set `LOCAL_ADMIN_HASH` to enable [private access keys](#private-access-keys).
+The following settings apply to the deployment.
 
 | Variable                  | Description                                                                      | Default                                                     |
 | ------------------------- | -------------------------------------------------------------------------------- | ----------------------------------------------------------- |
@@ -396,7 +437,7 @@ This project provides a search interface over publicly available metadata publis
 
 - **Cache behavior is explicit.** The default `CACHE_MODE=memory` does not persist downloaded documents. `CACHE_MODE=disk` intentionally stores bounded document and extracted-text caches in the `cache` volume; operators must account for that content in their storage, backup, and retention policies.
 - **The `download` tool does not proxy document bytes.** It returns a short-lived URL from AA's `fast_download.json` API. The `read` tool does download a document to bounded temporary storage, runs text extraction, and removes the temporary file unless disk caching was explicitly enabled.
-- **Access requires an Anna's Archive membership** — users supply their own AA
+- **Membership mode** — users supply their own AA
   key. In OAuth mode, the validated key is encrypted at rest until disconnect
   (or the one-hour session expires); in legacy-header mode it is not persisted.
   The server necessarily handles plaintext during validation, download/read,

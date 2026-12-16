@@ -19,6 +19,7 @@ import {
   InvalidTokenError,
   TemporarilyUnavailableError,
 } from "@modelcontextprotocol/sdk/server/auth/errors.js";
+import type { LocalKeys } from "./localKeys.js";
 import type { ValidationResult } from "./auth.js";
 import {
   KeyProtector,
@@ -32,6 +33,7 @@ import {
   type Retention,
 } from "./oauthRetention.js";
 
+const LOCAL_FINGERPRINT_PREFIX = "local:";
 const SCOPE = "annas:use";
 const AUTHORIZATION_REQUEST_TTL_MS = 10 * 60 * 1000;
 const AUTHORIZATION_CODE_TTL_MS = 5 * 60 * 1000;
@@ -64,6 +66,7 @@ interface AuthorizationCodeRow {
 }
 
 interface ConnectionRow {
+  key_fingerprint: string;
   id: string;
   client_id: string;
   key_ciphertext: string;
@@ -75,6 +78,7 @@ interface ConnectionRow {
 }
 
 interface AccessTokenRow {
+  key_fingerprint: string;
   client_id: string;
   connection_id: string;
   scopes: string[];
@@ -110,6 +114,7 @@ export interface OAuthProviderOptions {
   protector: KeyProtector;
   issuerUrl: URL;
   resourceUrl: URL;
+  localKeys?: LocalKeys;
   validateKey: (key: string) => Promise<ValidationResult>;
   now?: () => Date;
 }
@@ -154,6 +159,7 @@ export class PostgresOAuthProvider implements OAuthServerProvider {
   private readonly issuerUrl: URL;
   private readonly resourceUrl: URL;
   private readonly validateMembershipKey: (key: string) => Promise<ValidationResult>;
+  private readonly localKeys?: LocalKeys;
   private readonly now: () => Date;
 
   constructor(options: OAuthProviderOptions) {
@@ -162,6 +168,7 @@ export class PostgresOAuthProvider implements OAuthServerProvider {
     this.issuerUrl = options.issuerUrl;
     this.resourceUrl = options.resourceUrl;
     this.validateMembershipKey = options.validateKey;
+    this.localKeys = options.localKeys;
     this.now = options.now ?? (() => new Date());
     this.clientsStore = {
       getClient: (clientId) => this.getClient(clientId),
@@ -270,6 +277,11 @@ export class PostgresOAuthProvider implements OAuthServerProvider {
     };
   }
 
+  private async acceptsFingerprint(fingerprint: string, db?: PoolClient): Promise<boolean> {
+    const local = fingerprint.startsWith(LOCAL_FINGERPRINT_PREFIX);
+    return this.localKeys ? local && this.localKeys.has(fingerprint.slice(LOCAL_FINGERPRINT_PREFIX.length), db) : !local;
+  }
+
   async completeLink(
     requestToken: string,
     csrfToken: string,
@@ -280,19 +292,29 @@ export class PostgresOAuthProvider implements OAuthServerProvider {
     if (!request || request.csrf_hash !== tokenHash(csrfToken)) {
       throw new InvalidGrantError("This linking request is invalid or expired.");
     }
-    const validation = await this.validateMembershipKey(membershipKey);
-    if (!validation.ok) {
-      if (validation.reason === "unreachable") {
-        throw new TemporarilyUnavailableError(
-          "Anna's Archive could not be reached to validate the key. Please try again.",
-        );
-      }
-      throw new InvalidGrantError("The Anna's Archive membership key was not accepted.");
-    }
-
     const connectionId = randomUUID();
-    const encrypted = this.protector.encrypt(membershipKey, connectionId);
-    const fingerprint = this.protector.fingerprint(membershipKey, request.client_id);
+    let encrypted: EncryptedSecret;
+    let fingerprint: string;
+    if (this.localKeys) {
+      if (!await this.localKeys.accepts(membershipKey)) {
+        throw new InvalidGrantError("The private access key was not accepted.");
+      }
+      fingerprint = LOCAL_FINGERPRINT_PREFIX + tokenHash(membershipKey);
+      // Local connections need only the digest. The existing envelope columns are NOT NULL.
+      encrypted = { ciphertext: "", iv: "", tag: "" };
+    } else {
+      const validation = await this.validateMembershipKey(membershipKey);
+      if (!validation.ok) {
+        if (validation.reason === "unreachable") {
+          throw new TemporarilyUnavailableError(
+            "Anna's Archive could not be reached to validate the key. Please try again.",
+          );
+        }
+        throw new InvalidGrantError("The Anna's Archive membership key was not accepted.");
+      }
+      encrypted = this.protector.encrypt(membershipKey, connectionId);
+      fingerprint = this.protector.fingerprint(membershipKey, request.client_id);
+    }
     const authorizationCode = opaqueToken();
     const authorizationCodeExpiresAt = new Date(
       this.now().getTime() + AUTHORIZATION_CODE_TTL_MS,
@@ -447,7 +469,8 @@ export class PostgresOAuthProvider implements OAuthServerProvider {
     resource?: URL,
   ): Promise<OAuthTokens> {
     const initial = await this.refreshToken(refreshToken);
-    if (!initial || initial.client_id !== client.client_id || initial.revoked_at) {
+    if (!initial || initial.client_id !== client.client_id || initial.revoked_at ||
+        !await this.acceptsFingerprint(initial.key_fingerprint)) {
       throw new InvalidGrantError("Refresh token is invalid.");
     }
     if (initial.consumed_at) {
@@ -471,7 +494,7 @@ export class PostgresOAuthProvider implements OAuthServerProvider {
     }
 
     let revalidated = false;
-    if (this.now().getTime() - initial.last_validated_at.getTime() >= REVALIDATE_AFTER_MS) {
+    if (!this.localKeys && this.now().getTime() - initial.last_validated_at.getTime() >= REVALIDATE_AFTER_MS) {
       const validation = await this.revalidateConnection(initial);
       if (!validation.ok) {
         if (validation.reason === "unreachable") {
@@ -543,7 +566,7 @@ export class PostgresOAuthProvider implements OAuthServerProvider {
 
   private async refreshToken(token: string): Promise<RefreshTokenRow | undefined> {
     const result = await this.pool.query(
-      `SELECT rt.*, c.id, c.key_ciphertext, c.key_iv, c.key_tag, c.retention,
+      `SELECT rt.*, c.id, c.key_fingerprint, c.key_ciphertext, c.key_iv, c.key_tag, c.retention,
               c.last_validated_at, c.expires_at
        FROM oauth_refresh_tokens rt
        JOIN oauth_connections c ON c.id = rt.connection_id
@@ -558,12 +581,14 @@ export class PostgresOAuthProvider implements OAuthServerProvider {
     connectionId: string,
   ): Promise<{ retention: Retention; expiresAt: Date | null }> {
     const result = await database.query(
-      `SELECT retention FROM oauth_connections
+      `SELECT retention, key_fingerprint FROM oauth_connections
        WHERE id = $1 AND expires_at > $2
        FOR UPDATE`,
       [connectionId, this.now()],
     );
-    if (!result.rows[0]) throw new InvalidGrantError("Linked connection is expired.");
+    if (!result.rows[0] || !await this.acceptsFingerprint(result.rows[0].key_fingerprint, database)) {
+      throw new InvalidGrantError("Linked connection is invalid or expired.");
+    }
     const retention = result.rows[0].retention as Retention;
     const expiresAt = retentionExpiresAt(retention, this.now());
     await database.query(
@@ -647,7 +672,7 @@ export class PostgresOAuthProvider implements OAuthServerProvider {
 
   async verifyAccessToken(token: string): Promise<AuthInfo> {
     const result = await this.pool.query(
-      `SELECT at.client_id, at.connection_id, at.scopes, at.resource,
+      `SELECT c.key_fingerprint, at.client_id, at.connection_id, at.scopes, at.resource,
               at.expires_at, at.revoked_at, c.expires_at AS connection_expires_at
        FROM oauth_access_tokens at
        JOIN oauth_connections c ON c.id = at.connection_id
@@ -657,6 +682,7 @@ export class PostgresOAuthProvider implements OAuthServerProvider {
     const row = result.rows[0] as AccessTokenRow | undefined;
     if (
       !row ||
+      !await this.acceptsFingerprint(row.key_fingerprint) ||
       row.revoked_at ||
       row.expires_at <= this.now() ||
       row.resource !== this.resourceUrl.href ||
@@ -681,7 +707,9 @@ export class PostgresOAuthProvider implements OAuthServerProvider {
       [connectionId, this.now()],
     );
     const row = result.rows[0] as ConnectionRow | undefined;
-    if (!row) throw new InvalidTokenError("Linked connection is invalid or expired.");
+    if (!row || this.localKeys || !await this.acceptsFingerprint(row.key_fingerprint)) {
+      throw new InvalidTokenError("Linked connection is invalid or expired.");
+    }
     return this.protector.decrypt(envelope(row), row.id);
   }
 
