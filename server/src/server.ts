@@ -1,3 +1,4 @@
+import { localKeys } from "./localKeys.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { search, getByMd5, getStats } from "./db.js";
@@ -23,7 +24,9 @@ export function createServer(
   const server = new McpServer({
     name: "annas-archive",
     version: "1.0.0",
-    description: `Search ~48M books, papers, and documents from a local Anna's Archive metadata index.
+    description: localKeys
+      ? "Search local Anna's Archive metadata with an operator-issued key. Only metadata and statistics are available."
+      : `Search ~48M books, papers, and documents from a local Anna's Archive metadata index.
 
 Tools: search → download or read.
 
@@ -37,7 +40,9 @@ read: Extract and return full text from a document by MD5 hash. Also requires me
   server.registerTool(
     "search",
     {
-      description: `Search the local Anna's Archive metadata index (~48M books, papers, and documents). Returns metadata and MD5 hashes for downloading.
+      description: localKeys
+        ? "Search local metadata by query, title, author, ISBN or DOI. Returns matching records and MD5 identifiers."
+        : `Search the local Anna's Archive metadata index (~48M books, papers, and documents). Returns metadata and MD5 hashes for downloading.
 
 PARAMETERS — use any combination:
 - "query": General full-text search across title + author + publisher. Best for broad searches.
@@ -127,6 +132,24 @@ RESULTS include: title, author, year, language, format, file size, MD5 hash, ISB
   );
 
   server.registerTool(
+    "stats",
+    {
+      description: "Get statistics about the local Anna's Archive metadata index — total records and breakdown by source collection.",
+      _meta: oauthSecurity,
+    },
+    async () => {
+      const stats = await getStats();
+      const lines = [`Total documents: ${stats.total.toLocaleString()}\n\nBy source:`];
+      for (const [source, count] of Object.entries(stats.by_source)) {
+        lines.push(`  ${source}: ${count.toLocaleString()}`);
+      }
+      return { content: [{ type: "text", text: lines.join("\n") }] };
+    }
+  );
+
+  if (localKeys) return server;
+
+  server.registerTool(
     "download",
     {
       description: `Get a fast download URL for a document by its MD5 hash (from search results). Returns a temporary download link — use it promptly.
@@ -163,22 +186,6 @@ Present the URL as a clickable markdown link. To save locally: curl -L -o filena
       }
 
       return { content: [{ type: "text", text }] };
-    }
-  );
-
-  server.registerTool(
-    "stats",
-    {
-      description: "Get statistics about the local Anna's Archive metadata index — total records and breakdown by source collection.",
-      _meta: oauthSecurity,
-    },
-    async () => {
-      const stats = await getStats();
-      const lines = [`Total documents: ${stats.total.toLocaleString()}\n\nBy source:`];
-      for (const [source, count] of Object.entries(stats.by_source)) {
-        lines.push(`  ${source}: ${count.toLocaleString()}`);
-      }
-      return { content: [{ type: "text", text: lines.join("\n") }] };
     }
   );
 

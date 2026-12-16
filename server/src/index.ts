@@ -1,3 +1,4 @@
+import { localKeys } from "./localKeys.js";
 import { createServer } from "./server.js";
 import { search, getByMd5, getStats, pool } from "./db.js";
 import { getDownloadUrl } from "./download.js";
@@ -35,6 +36,7 @@ if (transport === "stdio") {
       issuerUrl: oauthConfig.issuerUrl,
       resourceUrl: oauthConfig.resourceUrl,
       validateKey: validateKeyLive,
+      localKeys,
     })
     : undefined;
   const resourceMetadataUrl = oauthConfig
@@ -297,6 +299,12 @@ if (transport === "stdio") {
       resolved.credential.clear();
     }
   }));
+
+  if (localKeys) {
+    app.get(["/api/download/:md5", "/api/read/:md5"], (_req, res) => {
+      res.status(403).json({ error: "This server provides metadata only." });
+    });
+  }
 
   // GET /api/download/:md5
   app.get("/api/download/:md5", asyncRoute(async (req, res) => {

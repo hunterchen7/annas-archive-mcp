@@ -2,6 +2,7 @@ import type { Request } from "express";
 import type { PostgresOAuthProvider } from "./oauthProvider.js";
 import type { ValidationResult } from "./auth.js";
 import { invalidateKey, validateKey } from "./auth.js";
+import { acceptsLocalKey, localKeys } from "./localKeys.js";
 import { takeSecretKey } from "./requestKey.js";
 
 const MAX_BEARER_BYTES = 2_048;
@@ -20,6 +21,11 @@ export class HeaderCredential implements MembershipCredential {
   constructor(private value: string) {}
 
   validateMembership(): Promise<ValidationResult> {
+    if (localKeys) {
+      return Promise.resolve(acceptsLocalKey(localKeys, this.value)
+        ? { ok: true }
+        : { ok: false, reason: "invalid" });
+    }
     return validateKey(this.value);
   }
 
@@ -101,6 +107,9 @@ export async function resolveCredential(
 ): Promise<ResolvedCredential> {
   const headerKey = takeSecretKey(req);
   const bearerToken = takeBearerToken(req);
+  if (localKeys && headerKey && !acceptsLocalKey(localKeys, headerKey)) {
+    throw Object.assign(new Error("Invalid private access key."), { status: 401 });
+  }
   if (!oauthProvider) {
     return {
       credential: new HeaderCredential(headerKey),
