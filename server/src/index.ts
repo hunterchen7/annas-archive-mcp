@@ -1,4 +1,4 @@
-import { localKeys } from "./localKeys.js";
+import { adminHash, hashPattern, keyNamePattern, localKeys } from "./localKeys.js";
 import { createServer } from "./server.js";
 import { search, getByMd5, getStats, pool } from "./db.js";
 import { getDownloadUrl } from "./download.js";
@@ -7,9 +7,9 @@ import { keyValidationError, validateKeyLive } from "./auth.js";
 import { isMd5 } from "./identifiers.js";
 import { parseReadQuery, parseSearchQuery } from "./httpInput.js";
 import { boundedInteger } from "./config.js";
-import { resolveCredential } from "./credential.js";
+import { resolveCredential, takeBearerToken } from "./credential.js";
 import { oauthConfigFromEnv } from "./oauthConfig.js";
-import { KeyProtector } from "./oauthCrypto.js";
+import { KeyProtector, safeTokenEqual, tokenHash } from "./oauthCrypto.js";
 import { PostgresOAuthProvider, oauthScope } from "./oauthProvider.js";
 import { oauthPortalRouter } from "./oauthPortal.js";
 import { publicClientOAuthMetadata } from "./oauthMetadata.js";
@@ -20,6 +20,8 @@ import express from "express";
 import type { Request, Response, NextFunction, RequestHandler } from "express";
 
 const transport = process.env.TRANSPORT || "http";
+
+if (localKeys) await localKeys.initialize();
 
 if (transport === "stdio") {
   const server = createServer(process.env.ANNAS_SECRET_KEY || "");
@@ -273,6 +275,39 @@ if (transport === "stdio") {
   }));
 
   // --- REST API ---
+
+  if (localKeys && adminHash && adminHash !== "none") {
+    const keys = localKeys;
+    const expectedHash = adminHash;
+    app.use("/api/keys", (req, res, next) => {
+      const token = takeBearerToken(req);
+      if (!token.startsWith("local_admin_") || !safeTokenEqual(tokenHash(token), expectedHash)) {
+        res.sendStatus(401);
+        return;
+      }
+      next();
+    });
+    app.get("/api/keys", asyncRoute(async (_req, res) => {
+      res.json(await keys.list());
+    }));
+    app.post("/api/keys", express.json({ limit: "1kb" }), asyncRoute(async (req, res) => {
+      const { name, hash } = req.body ?? {};
+      if (typeof name !== "string" || !keyNamePattern.test(name) ||
+          typeof hash !== "string" || !hashPattern.test(hash)) {
+        res.sendStatus(400);
+        return;
+      }
+      res.sendStatus(await keys.issue(name, hash) ? 201 : 409);
+    }));
+    app.delete("/api/keys/:name/:id", asyncRoute(async (req, res) => {
+      const { name, id } = req.params;
+      if (typeof name !== "string" || typeof id !== "string") {
+        res.sendStatus(400);
+        return;
+      }
+      res.sendStatus(await keys.revoke(name, id) ? 204 : 404);
+    }));
+  }
 
   // GET /api/search
   app.get("/api/search", asyncRoute(async (req, res) => {

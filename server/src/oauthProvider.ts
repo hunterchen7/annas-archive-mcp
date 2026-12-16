@@ -19,7 +19,7 @@ import {
   InvalidTokenError,
   TemporarilyUnavailableError,
 } from "@modelcontextprotocol/sdk/server/auth/errors.js";
-import { acceptsLocalKey } from "./localKeys.js";
+import type { LocalKeys } from "./localKeys.js";
 import type { ValidationResult } from "./auth.js";
 import {
   KeyProtector,
@@ -114,7 +114,7 @@ export interface OAuthProviderOptions {
   protector: KeyProtector;
   issuerUrl: URL;
   resourceUrl: URL;
-  localKeys?: ReadonlySet<string>;
+  localKeys?: LocalKeys;
   validateKey: (key: string) => Promise<ValidationResult>;
   now?: () => Date;
 }
@@ -159,7 +159,7 @@ export class PostgresOAuthProvider implements OAuthServerProvider {
   private readonly issuerUrl: URL;
   private readonly resourceUrl: URL;
   private readonly validateMembershipKey: (key: string) => Promise<ValidationResult>;
-  private readonly localKeys?: ReadonlySet<string>;
+  private readonly localKeys?: LocalKeys;
   private readonly now: () => Date;
 
   constructor(options: OAuthProviderOptions) {
@@ -277,9 +277,9 @@ export class PostgresOAuthProvider implements OAuthServerProvider {
     };
   }
 
-  private acceptsFingerprint(fingerprint: string): boolean {
+  private async acceptsFingerprint(fingerprint: string, db?: PoolClient): Promise<boolean> {
     const local = fingerprint.startsWith(LOCAL_FINGERPRINT_PREFIX);
-    return this.localKeys ? local && this.localKeys.has(fingerprint.slice(LOCAL_FINGERPRINT_PREFIX.length)) : !local;
+    return this.localKeys ? local && this.localKeys.has(fingerprint.slice(LOCAL_FINGERPRINT_PREFIX.length), db) : !local;
   }
 
   async completeLink(
@@ -296,7 +296,7 @@ export class PostgresOAuthProvider implements OAuthServerProvider {
     let encrypted: EncryptedSecret;
     let fingerprint: string;
     if (this.localKeys) {
-      if (!acceptsLocalKey(this.localKeys, membershipKey)) {
+      if (!await this.localKeys.accepts(membershipKey)) {
         throw new InvalidGrantError("The private access key was not accepted.");
       }
       fingerprint = LOCAL_FINGERPRINT_PREFIX + tokenHash(membershipKey);
@@ -470,7 +470,7 @@ export class PostgresOAuthProvider implements OAuthServerProvider {
   ): Promise<OAuthTokens> {
     const initial = await this.refreshToken(refreshToken);
     if (!initial || initial.client_id !== client.client_id || initial.revoked_at ||
-        !this.acceptsFingerprint(initial.key_fingerprint)) {
+        !await this.acceptsFingerprint(initial.key_fingerprint)) {
       throw new InvalidGrantError("Refresh token is invalid.");
     }
     if (initial.consumed_at) {
@@ -586,7 +586,7 @@ export class PostgresOAuthProvider implements OAuthServerProvider {
        FOR UPDATE`,
       [connectionId, this.now()],
     );
-    if (!result.rows[0] || !this.acceptsFingerprint(result.rows[0].key_fingerprint)) {
+    if (!result.rows[0] || !await this.acceptsFingerprint(result.rows[0].key_fingerprint, database)) {
       throw new InvalidGrantError("Linked connection is invalid or expired.");
     }
     const retention = result.rows[0].retention as Retention;
@@ -682,7 +682,7 @@ export class PostgresOAuthProvider implements OAuthServerProvider {
     const row = result.rows[0] as AccessTokenRow | undefined;
     if (
       !row ||
-      !this.acceptsFingerprint(row.key_fingerprint) ||
+      !await this.acceptsFingerprint(row.key_fingerprint) ||
       row.revoked_at ||
       row.expires_at <= this.now() ||
       row.resource !== this.resourceUrl.href ||
@@ -707,7 +707,7 @@ export class PostgresOAuthProvider implements OAuthServerProvider {
       [connectionId, this.now()],
     );
     const row = result.rows[0] as ConnectionRow | undefined;
-    if (!row || this.localKeys || !this.acceptsFingerprint(row.key_fingerprint)) {
+    if (!row || this.localKeys || !await this.acceptsFingerprint(row.key_fingerprint)) {
       throw new InvalidTokenError("Linked connection is invalid or expired.");
     }
     return this.protector.decrypt(envelope(row), row.id);

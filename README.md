@@ -14,37 +14,50 @@ without creating an account for this server.
 
 ## Private access keys
 
-On a machine you trust, run this once per person from the repository root.
+On the operator's Mac, install the CLI with Node.js 22 or newer on your PATH.
+Replace the example HTTPS origin with your own.
 
 ```sh
-./issue-key.sh
+mkdir -p ~/.local/bin
+install -m 755 aa-mcp.mjs ~/.local/bin/aa-mcp
+aa-mcp init https://aa-mcp.example.com
 ```
 
-1. Give the person the `local_` key through a private channel. Anyone who has
-   it can search. Keep the terminal output out of logs and shared history.
-2. Add just the hash to `LOCAL_KEY_HASHES` in the server's `.env`. Separate
-   multiple hashes with commas. Keep a record of which hash belongs to whom.
-3. With the existing database running, apply the change on every server instance.
+Copy the printed `LOCAL_ADMIN_HASH` line to the server's `.env`. With the
+database running, run `docker compose up -d --build --no-deps mcp-server`.
+The first start creates the key registry in PostgreSQL. Existing membership
+connections need to relink. OAuth still needs the
+[server configuration](#chatgpt-codex-and-claudeai-oauth) and schema.
 
-   ```sh
-   docker compose up -d --build --no-deps --force-recreate mcp-server
-   curl -fsS http://localhost:3001/health
-   ```
+### Manage access from the Mac
 
-4. Enter the private key on the OAuth link page, send it as
-   `X-Annas-Secret-Key` over HTTPS, or set `ANNAS_SECRET_KEY` for stdio.
-   Existing membership connections need to relink. OAuth still requires the
-   [server configuration](#chatgpt-codex-and-claudeai-oauth) and schema.
+```sh
+aa-mcp issue alex     # Prints the private file path
+aa-mcp list           # Active names and issue dates
+aa-mcp copy alex      # Copies the key to the macOS clipboard
+aa-mcp revoke alex    # Blocks the key and linked sessions immediately
+```
 
-To revoke access, remove the person's hash and recreate the server. To revoke
-everyone, set `LOCAL_KEY_HASHES=none`. **An empty or unset value restores
-membership mode.** Generate a fresh key to reissue access. Re-adding a removed
-hash can reactivate unexpired OAuth sessions.
+Use a distinct lowercase name per person. Send only that person's key through
+a private channel. They can paste it into the OAuth link page or use
+`X-Annas-Secret-Key` over HTTPS. The stdio transport accepts `ANNAS_SECRET_KEY`.
+Revoke before reissuing a name. The new key has its own file. Revocation leaves
+the old file on disk and permanently disables its digest.
 
-Private mode verifies SHA-256 hashes locally. OAuth stores only the digest
-for each key and checks the active list on every token use and refresh. The
-server never sends private keys to Anna's Archive. MCP exposes only `search`
-and `stats`. REST metadata lookup works, and read/download return HTTP 403.
+The CLI creates owner-only files in `~/.config/aa-mcp` (override with
+`AA_MCP_HOME`). Keep `admin.json` private. It contains the administrative
+credential used over HTTPS for the key management API. The server stores its
+SHA-256 digest. The CLI generates user keys locally and registers only their
+names and hashes. The server receives the actual user key during OAuth linking
+or header authentication. It never forwards these keys to Anna's Archive.
+
+Set `LOCAL_ADMIN_HASH=none` and recreate the server to disable remote
+management while retaining private search. For admin rotation, initialize a
+fresh CLI directory and replace the server digest. **An empty or unset value
+restores membership mode.**
+
+Private mode exposes only `search` and `stats` in MCP. REST metadata lookup
+works, and read/download return HTTP 403.
 
 ## Tools
 
@@ -341,7 +354,7 @@ annas-archive-mcp/
 
 ### Environment Variables
 
-Set `LOCAL_KEY_HASHES` to enable [private access keys](#private-access-keys).
+Set `LOCAL_ADMIN_HASH` to enable [private access keys](#private-access-keys).
 The following settings apply to the deployment.
 
 | Variable                  | Description                                                                      | Default                                                     |

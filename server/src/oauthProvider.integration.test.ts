@@ -1,3 +1,4 @@
+import { LocalKeys } from "./localKeys.js";
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import { after, beforeEach, describe, test } from "node:test";
@@ -29,7 +30,7 @@ function pkceChallenge(verifier: string): string {
 async function linkedFlow(
   retention: Retention,
   now?: () => Date,
-  localKeys?: ReadonlySet<string>,
+  localKeys?: LocalKeys,
   membershipKey = "membership-secret",
 ): Promise<Flow> {
   if (!pool) throw new Error("Integration database is not configured.");
@@ -167,7 +168,12 @@ describe("PostgresOAuthProvider", () => {
   integrationTest("local keys link by hash, refresh offline and lose access on removal", async () => {
     if (!pool) return;
     const key = `local_${opaqueToken()}`;
-    const keys = new Set([tokenHash(key)]);
+    const keys = new LocalKeys(pool);
+    await keys.initialize();
+    await pool.query("TRUNCATE local_access_keys");
+    assert.ok(await keys.issue("alice", tokenHash(key)));
+    assert.equal(await keys.issue("alice", tokenHash(opaqueToken())), false);
+    assert.equal(await keys.revoke("alice", "wrong"), false);
     await assert.rejects(linkedFlow("persistent", undefined, keys), /private access key/);
     const flow = await linkedFlow("persistent", undefined, keys, key);
     const tokens = await flow.provider.exchangeAuthorizationCode(flow.client, flow.authorizationCode);
@@ -178,7 +184,13 @@ describe("PostgresOAuthProvider", () => {
     await pool.query("UPDATE oauth_connections SET last_validated_at = now() - interval '2 days'");
     const rotated = await flow.provider.exchangeRefreshToken(flow.client, tokens.refresh_token);
     await flow.provider.verifyAccessToken(rotated.access_token);
-    keys.clear();
+    const [entry] = await keys.list();
+    assert.equal(entry.name, "alice");
+    assert.ok(await keys.revoke("alice", entry.id));
+    assert.deepEqual(await keys.list(), []);
+    assert.equal(await keys.issue("alice", tokenHash(key)), false);
+    assert.ok(await keys.issue("alice", tokenHash(opaqueToken())));
+    assert.equal(await keys.revoke("alice", entry.id), false);
     await assert.rejects(flow.provider.verifyAccessToken(rotated.access_token), /invalid or expired/);
     assert.ok(rotated.refresh_token);
     await assert.rejects(flow.provider.exchangeRefreshToken(flow.client, rotated.refresh_token), /invalid/);
